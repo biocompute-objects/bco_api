@@ -152,7 +152,7 @@ class ModifyBcoDraftSerializer(serializers.Serializer):
     - validate: Validates the incoming data for updating a BCO draft.
     - update: Updates a BCO instance based on the validated data.
     """
-    contents = serializers.JSONField()
+    contents = serializers.JSONField(validators=[validate_contents_is_object])
     authorized_users = serializers.ListField(child=serializers.CharField(), required=False)
 
     def validate(self, attrs):
@@ -197,9 +197,12 @@ class ModifyBcoDraftSerializer(serializers.Serializer):
         bco_instance.contents = validated_data['contents']
         bco_instance.last_update=timezone.now()
         bco_contents = bco_instance.contents
-        bco_contents["provenance_domain"]["modified"] = datetime_converter(
-            timezone.now()
-        )
+        # Drafts may be incomplete: only stamp `modified` if there is a
+        # provenance_domain to stamp.
+        if isinstance(bco_contents.get("provenance_domain"), dict):
+            bco_contents["provenance_domain"]["modified"] = datetime_converter(
+                timezone.now()
+            )
         etag = generate_etag(bco_contents)
         bco_instance.contents['etag'] = etag
         score = bco_score(bco_instance=bco_instance)
@@ -238,7 +241,7 @@ class BcoDraftSerializer(serializers.Serializer):
     """
 
     object_id = serializers.URLField(required=False)
-    contents = serializers.JSONField()
+    contents = serializers.JSONField(validators=[validate_contents_is_object])
     prefix = serializers.CharField(max_length=5, min_length=3, default="BCO")
     authorized_users = serializers.ListField(child=serializers.CharField(), required=False)
 

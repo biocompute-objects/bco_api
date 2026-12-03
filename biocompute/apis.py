@@ -74,6 +74,71 @@ BCO_DRAFT_SCHEMA = openapi.Schema(
         description="BCO Drafts to create.",
     )
 
+
+def draft_validation_report(contents) -> dict:
+    """Validate saved draft contents against IEEE 2791 for the response.
+
+    Drafts are saved whether or not they are valid; this reports what would
+    stop the draft from being published. A failure in the validator itself
+    must not turn a saved draft into an error response, so it is reported as
+    a warning instead.
+    """
+
+    try:
+        _, results = BcoValidator().parse_and_validate(contents).popitem()
+    except Exception as err:
+        return {
+            "valid": None,
+            "number_of_errors": None,
+            "errors": [],
+            "error_detail": [],
+            "warnings": [f"Schema validation could not be run: {err}"],
+        }
+    return results
+
+
+def validation_summary(results: dict) -> str:
+    """One sentence on a draft's validation results, for the message."""
+
+    if results["valid"] is None:
+        return "Schema validation could not be run; see data.validation."
+    if results["valid"]:
+        summary = "Valid against the IEEE 2791 schema."
+    else:
+        count = results["number_of_errors"]
+        summary = (
+            f"{count} IEEE 2791 schema error{'s' if count != 1 else ''}"
+            " (see data.validation); these must be fixed before publishing."
+        )
+    if results["warnings"]:
+        summary += f" {len(results['warnings'])} warning(s)."
+    return summary
+
+
+def submitted_object_id(object, index):
+    """Best identifier for a submitted draft, for use in responses."""
+
+    if isinstance(object, dict):
+        if object.get("object_id"):
+            return object["object_id"]
+        contents = object.get("contents")
+        if isinstance(contents, dict) and contents.get("object_id"):
+            return contents["object_id"]
+    return index
+
+
+def invalid_request_body() -> Response:
+    return Response(
+        status=status.HTTP_400_BAD_REQUEST,
+        data=[bulk_response_constructor(
+            identifier=None,
+            status="REJECTED",
+            code=400,
+            message="Request body must be a non-empty list of objects,"
+                " each with `contents`.",
+        )],
+    )
+
 class DraftsCreateApi(APIView):
     """Create BCO Draft [Bulk Enabled]
 
@@ -188,14 +253,6 @@ class DraftsCreateApi(APIView):
                     data={"validation": validation},
                 ))
                 accepted_requests = True
-
-                except Exception as err:
-                    response_data.append(bulk_response_constructor(
-                        identifier=serialized_bco['object_id'].value,
-                        status = "SERVER ERROR",
-                        code= 500,
-                        message= f"BCO {serialized_bco['object_id'].value} failed",
-                    ))
 
             else:
                 response_data.append(bulk_response_constructor(
