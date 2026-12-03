@@ -115,136 +115,26 @@ class BcoValidator:
         identifier = bco.get("object_id", "Unknown")
         results = {
             identifier: {
-                'number_of_errors': 0, 
-                'error_detail': [],
-                'score': 0,
+                "valid": not errors,
+                "number_of_errors": len(errors),
+                "errors": errors,
+                "error_detail": [_legacy_detail(e) for e in errors],
+                "warnings": warnings,
+                "score": score,
             }
         }
 
-        # Validate against the base schema
-        base_schema = self.load_schema(bco['spec_version'])
-        base_errors = self.validate_json(base_schema, bco)
-        results[identifier]['error_detail'].extend(base_errors)
-        results[identifier]['number_of_errors'] += len(base_errors)
 
-        if "usability_domain" in bco:
-            results[identifier]['score'] = sum(len(s) for s in bco['usability_domain'])
+def validate_contents_is_object(value):
+    """BCO contents must be a JSON object; anything else cannot be stored,
+    scored or validated as a BCO."""
 
-        # Validate against extension schemas, if any
-        for extension in bco.get("extension_domain", []):
-            extension_schema_uri = extension.get("extension_schema")
-            extension_schema = self.load_schema(extension_schema_uri)
-            if not isinstance(extension_schema, dict):  # Validation passed
-                extension_errors = self.validate_json(extension_schema, extension)
-                results[identifier]['error_detail'].extend(extension_errors)
-                results[identifier]['number_of_errors'] += len(extension_errors)
-
-        return results
-
-class ModifyBcoDraftSerializer(serializers.Serializer):
-    """Serializer for modifying draft BioCompute Objects (BCO).
-
-    This serializer is used to validate and serialize data related to the
-    update of BCO drafts.
-
-    Attributes:
-    - contents (JSONField): 
-        The contents of the BCO in JSON format.
-    - authorized_users (ListField): 
-        A list of usernames authorized to access the BCO, besides the owner.
-
-    Methods:
-    - validate: Validates the incoming data for updating a BCO draft.
-    - update: Updates a BCO instance based on the validated data.
-    """
-    contents = serializers.JSONField()
-    authorized_users = serializers.ListField(child=serializers.CharField(), required=False)
-
-    def validate(self, attrs):
-        """BCO Modify Draft Validator
-
-        Parameters:
-        - attrs (dict): 
-            The incoming data to be validated.
-
-        Returns:
-        - dict:
-            The validated data.
-
-        Raises:
-        - serializers.ValidationError: If any validation checks fail.
-        """
-
-        errors = {}
-
-        if 'authorized_users' in attrs:
-            for user in attrs['authorized_users']:
-                try:
-                    User.objects.get(username=user)
-                except Exception as err:
-                    errors['authorized_users'] =f"Invalid user: {user}"
-
-        if errors:
-            raise serializers.ValidationError(errors)
-
-        return attrs
-
-    @transaction.atomic
-    def update(self, validated_data):
-        """Update BCO
-
-        Updates an existing BioCompute Object (BCO) draft instance with
-        validated data.
-
-        This method applies the validated changes to a BCO draft, including
-        updating its contents and the list of authorized users. It also
-        recalculates the `etag` of the BCO to reflect the new contents
-        and ensures that the `last_update` timestamp is current. If a list of
-        `authorized_users` is provided, this method replaces the current list
-        of authorized users with the new list, allowing for dynamic access
-        control to the BCO. Users not included in the new list will lose
-        their access unless they are the owner or have other permissions.
-
-        This method employs Django's atomic transactions to ensure database
-        integrity during the update process. 
-
-        Parameters:
-        - instance (Bco):
-            The BCO instance to be updated. This parameter is automatically
-            supplied by the Django Rest Framework and not explicitly passed
-            in the serializer's call.
-        - validated_data (dict): 
-            The data that has passed validation checks and is to be used to
-            update the BCO instance. It includes updated `contents` and
-            potentially a new list of `authorized_users`.
-
-        Returns:
-        - Bco: The updated BCO instance
-
-        Raises:
-        - Bco.DoesNotExist: 
-            If the BCO instance with the specified `object_id` does not exist.
-        - User.DoesNotExist:
-            If one or more of the usernames in the `authorized_users` list do not correspond to valid User instances.
-        """
-
-        authorized_usernames = validated_data.pop('authorized_users', [])
-        bco_instance = Bco.objects.get(
-            object_id = validated_data['contents']['object_id']
+    if not isinstance(value, dict):
+        raise serializers.ValidationError(
+            f"BCO contents must be a JSON object, got {type(value).__name__}."
         )
-        bco_instance.contents = validated_data['contents']
-        bco_instance.last_update=timezone.now()
-        bco_contents = deepcopy(bco_instance.contents)
-        etag = generate_etag(bco_contents)
-        bco_instance.contents['etag'] = etag
-        bco_instance.save()
-        if authorized_usernames:
-            authorized_users = User.objects.filter(
-                username__in=authorized_usernames
-            )
-            bco_instance.authorized_users.set(authorized_users)
+    return value
 
-        return bco_instance
 
 class ModifyBcoDraftSerializer(serializers.Serializer):
     """Serializer for modifying draft BioCompute Objects (BCO).
