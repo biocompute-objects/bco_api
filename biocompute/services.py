@@ -2,6 +2,7 @@
 # biocopmute/services.py
 
 import datetime
+import functools
 import os
 import glob
 import copy
@@ -32,88 +33,251 @@ Service functions for working with BCOs
 HOSTNAME = settings.PUBLIC_HOSTNAME
 BASE_DIR = settings.BASE_DIR
 
+IEEE_2791_URI = "https://w3id.org/ieee/ieee-2791-schema/2791object.json"
+SCHEMA_DIR = os.path.join(BASE_DIR, "config", "schemas")
+
+# Accepted spellings of the IEEE 2791 base schema URI.
+_IEEE_URI_RE = re.compile(
+    r"^https?://(?:www\.)?w3id\.org/ieee/ieee-2791-schema/(?:2791object\.json)?$"
+)
+# Extension schemas are published both under w3id.org and on GitHub, e.g.
+#   http://www.w3id.org/biocompute/extension_domain/1.2.0/dataset/dataset_extension.json
+#   https://raw.githubusercontent.com/biocompute-objects/extension_domain/1.1.0/scm/scm_extension.json
+_EXTENSION_URI_RE = re.compile(
+    r"^https?://(?:www\.)?"
+    r"(?:w3id\.org/biocompute|raw\.githubusercontent\.com/biocompute-objects)"
+    r"/extension_domain/(?P<version>\d+\.\d+\.\d+)"
+    r"/(?P<name>[a-z_]+)/(?P=name)_extension\.json$"
+)
+# jsonschema messages embed a repr of the offending value, which can be an
+# entire domain. Keep messages readable.
+_MAX_MESSAGE_LENGTH = 500
+_MAX_SUB_ERRORS = 10
+
+
+@functools.lru_cache(maxsize=None)
+def _load_validator(schema_path: str) -> jsonschema.Draft7Validator:
+    """Load a local schema file (resolving its relative $refs) once."""
+
+    schema = jsonref.load_uri(f"file://{schema_path}")
+    return jsonschema.Draft7Validator(schema)
+
+
+def local_schema_path(schema_uri) -> str:
+    """Map a schema URI to the copy bundled with this server.
+
+    Returns the file path, or None if this server has no copy. Schemas are
+    never fetched from the network: the URI comes from the submitted BCO, and
+    fetching it would let any client make this server request any URL.
+    """
+
+    if not isinstance(schema_uri, str):
+        return None
+    if _IEEE_URI_RE.match(schema_uri):
+        return os.path.join(SCHEMA_DIR, "2791", "2791object.json")
+    match = _EXTENSION_URI_RE.match(schema_uri)
+    if match:
+        path = os.path.join(
+            SCHEMA_DIR,
+            match["version"],
+            f"{match['name']}_extension.json",
+        )
+        if os.path.isfile(path):
+            return path
+    return None
+
+
+def _format_path(parts) -> str:
+    """Render a JSON path as e.g. provenance_domain.contributors[0].name"""
+
+    out = ""
+    for part in parts:
+        if isinstance(part, int):
+            out += f"[{part}]"
+        else:
+            out += f".{part}" if out else str(part)
+    return out or "(root)"
+
+
+def _json_pointer(parts) -> str:
+    """Render a JSON path as an RFC 6901 pointer."""
+
+    return "".join(
+        "/" + str(part).replace("~", "~0").replace("/", "~1") for part in parts
+    )
+
+
+def _truncate(message: str) -> str:
+    if len(message) <= _MAX_MESSAGE_LENGTH:
+        return message
+    return message[:_MAX_MESSAGE_LENGTH] + "... [truncated]"
+
+
+def _error_record(error, prefix=()) -> dict:
+    """Turn a jsonschema ValidationError into a structured error report."""
+
+    parts = list(prefix) + list(error.absolute_path)
+    record = {
+        "path": _format_path(parts),
+        "pointer": _json_pointer(parts),
+        "domain": str(parts[0]) if parts else None,
+        "keyword": error.validator,
+        "message": _truncate(error.message),
+        "schema_path": "/".join(str(p) for p in error.absolute_schema_path),
+    }
+    if error.validator == "required" and isinstance(error.validator_value, list):
+        instance = error.instance if isinstance(error.instance, dict) else {}
+        record["missing"] = [
+            field for field in error.validator_value if field not in instance
+        ]
+    # anyOf / oneOf failures only say "not valid under any of the given
+    # schemas"; the sub-errors explain why.
+    if error.context:
+        ranked = sorted(error.context, key=jsonschema.exceptions.relevance)
+        record["sub_errors"] = [
+            {
+                "path": _format_path(list(prefix) + list(sub.absolute_path)),
+                "keyword": sub.validator,
+                "message": _truncate(sub.message),
+            }
+            for sub in ranked[:_MAX_SUB_ERRORS]
+        ]
+    return record
+
+
+def _legacy_detail(record: dict) -> str:
+    """The original `error_detail` string format: "[a][b][0]: message"."""
+
+    path = "".join(
+        f"[{p}]" for p in record["pointer"].split("/")[1:]
+    ).replace("~1", "/").replace("~0", "~")
+    return f"{path}: {record['message']}" if path else record["message"]
+
+
 class BcoValidator:
     """BCO Validator
 
-    Handles validation of BioCompute Objects (BCOs) against JSON Schemas.
+    Validates BioCompute Objects (BCOs) against the IEEE 2791 schema and any
+    extension schemas they declare, using the schema copies bundled in
+    config/schemas.
     """
-
-    def __init__(self):
-        """Initializes the BCOValidator with common attributes, if any."""
-        self.base_path = f"{BASE_DIR}/config/IEEE/2791object.json"
 
     @staticmethod
     def load_schema(schema_uri):
+        """Return the Draft7Validator for a schema URI, or None if this server
+        has no copy of that schema."""
+
+        path = local_schema_path(schema_uri)
+        if path is None:
+            return None
+        return _load_validator(path)
+
+    @staticmethod
+    def _iter_errors(validator, instance, prefix=()):
+        errors = sorted(
+            validator.iter_errors(instance),
+            key=lambda e: [str(p) for p in e.absolute_path],
+        )
+        return [_error_record(error, prefix) for error in errors]
+
+    def validate_json(self, schema_uri, json_object, prefix=()):
+        """Validate a JSON object against the schema at `schema_uri`.
+
+        Returns a list of structured error records, empty if valid, or None if
+        the schema is not available on this server.
         """
-        Loads a JSON Schema from a given URI.
 
-        Parameters:
-        - schema_uri (str): The URI or path to the JSON schema.
-
-        Returns:
-        - dict: The loaded JSON schema.
-        """
-        schema_mapping = {
-            "https://w3id.org/ieee/ieee-2791-schema/2791object.json": f"{BASE_DIR}/config/schemas/2791/2791object.json",
-            "https://raw.githubusercontent.com/biocompute-objects/extension_domain/1.1.0/dataset/dataset_extension.json": f"{BASE_DIR}/config/schemas/1.1.0/dataset_extension.json",
-            "https://raw.githubusercontent.com/biocompute-objects/extension_domain/1.1.0/fhir/fhir_extension.json": f"{BASE_DIR}/config/schemas/1.1.0/fhir_extension.json",
-            "https://raw.githubusercontent.com/biocompute-objects/extension_domain/1.1.0/galaxy/galaxy_extension.json": f"{BASE_DIR}/config/schemas/1.1.0/galaxy_extension.json",
-            "https://raw.githubusercontent.com/biocompute-objects/extension_domain/1.1.0/license/license_extension.json": f"{BASE_DIR}/config/schemas/1.1.0/license_extension.json",
-            "https://raw.githubusercontent.com/biocompute-objects/extension_domain/1.1.0/scm/scm_extension.json": f"{BASE_DIR}/config/schemas/1.1.0/scm_extension.json",
-            "https://raw.githubusercontent.com/biocompute-objects/extension_domain/1.2.0/dataset/dataset_extension.json": f"{BASE_DIR}/config/schemas/1.2.0/dataset_extension.json",
-            "https://raw.githubusercontent.com/biocompute-objects/extension_domain/1.2.0/fhir/fhir_extension.json": f"{BASE_DIR}/config/schemas/1.2.0/fhir_extension.json",
-            "https://raw.githubusercontent.com/biocompute-objects/extension_domain/1.2.0/galaxy/galaxy_extension.json": f"{BASE_DIR}/config/schemas/1.2.0/galaxy_extension.json",
-            "https://raw.githubusercontent.com/biocompute-objects/extension_domain/1.2.0/license/license_extension.json": f"{BASE_DIR}/config/schemas/1.2.0/license_extension.json",
-            "https://raw.githubusercontent.com/biocompute-objects/extension_domain/1.2.0/scm/scm_extension.json": f"{BASE_DIR}/config/schemas/1.2.0/scm_extension.json"
-        }
-
-        if schema_uri in schema_mapping:
-            print(schema_uri in schema_mapping, schema_uri)
-            return jsonref.load_uri(f"file://{schema_mapping[schema_uri]}")
-        else:
-            print(schema_uri in schema_mapping, schema_uri)
-        try:
-            return jsonref.load_uri(schema_uri)
-        except (JSONDecodeError, TypeError, RequestsConnectionError) as e:
-            error_msg = "Failed to load schema. "
-            if isinstance(e, JSONDecodeError):
-                return {schema_uri: [error_msg + "JSON Decode Error."]}
-            elif isinstance(e, TypeError):
-                return {schema_uri: [error_msg + "Invalid format."]}
-            elif isinstance(e, RequestsConnectionError):
-                return {schema_uri: [error_msg + "Connection Error."]}
-
-    def validate_json(self, schema, json_object):
-        """
-        Validates a JSON object against a specified schema.
-
-        Parameters:
-        - schema (dict): The JSON schema to validate against.
-        - json_object (dict): The JSON object to be validated.
-
-        Returns:
-        - list: A list of error messages, empty if valid.
-        """
-        errors = []
-        validator = jsonschema.Draft7Validator(schema)
-        for error in validator.iter_errors(json_object):
-            path = "".join(f"[{v}]" for v in error.path)
-            errors.append(f"{path}: {error.message}" if path else error.message)
-        return errors
+        validator = self.load_schema(schema_uri)
+        if validator is None:
+            return None
+        return self._iter_errors(validator, json_object, prefix)
 
     def parse_and_validate(self, bco):
-        """
-        Parses and validates a BCO against both the base and extension schemas.
+        """Validate a BCO against the IEEE 2791 schema and its extensions.
 
         Parameters:
-        - bco (dict): The BioCompute Object to validate.
+        - bco (dict): The BioCompute Object contents to validate.
 
         Returns:
-        - dict: A dictionary containing the validation results.
+        - dict: {object_id: results}, where results holds:
+          - valid (bool)
+          - number_of_errors (int)
+          - errors (list of dict): one record per problem, with `path`,
+            `pointer` (RFC 6901), `domain`, `keyword` (the failed JSON Schema
+            keyword), `message`, `schema_path`, and where relevant `missing`
+            (absent required fields) and `sub_errors` (why anyOf/oneOf failed)
+          - error_detail (list of str): the same errors as "[path]: message"
+            strings, the format earlier versions returned
+          - warnings (list of str): things that were not checked, such as an
+            extension whose schema this server does not have
+          - score (int)
         """
-        
-        identifier = bco.get("object_id", "Unknown")
-        results = {
+
+        identifier = "Unknown"
+        if isinstance(bco, dict):
+            identifier = bco.get("object_id") or "Unknown"
+        errors = []
+        warnings = []
+        score = 0
+
+        if not isinstance(bco, dict):
+            errors.append({
+                "path": "(root)",
+                "pointer": "",
+                "domain": None,
+                "keyword": "type",
+                "message": "BCO contents must be a JSON object, got "
+                    f"{type(bco).__name__}.",
+                "schema_path": "type",
+            })
+        else:
+            # Always validate against IEEE 2791, whatever spec_version claims.
+            errors.extend(self.validate_json(IEEE_2791_URI, bco))
+
+            spec_version = bco.get("spec_version")
+            if spec_version is not None and \
+                    not (isinstance(spec_version, str)
+                         and _IEEE_URI_RE.match(spec_version)):
+                errors.append({
+                    "path": "spec_version",
+                    "pointer": "/spec_version",
+                    "domain": "spec_version",
+                    "keyword": "const",
+                    "message": f"Unsupported spec_version {spec_version!r}. "
+                        f"Expected the IEEE 2791 schema, {IEEE_2791_URI}. The "
+                        "BCO was validated against IEEE 2791.",
+                    "schema_path": "properties/spec_version",
+                })
+
+            usability_domain = bco.get("usability_domain")
+            if isinstance(usability_domain, list):
+                score = sum(
+                    len(s) for s in usability_domain if isinstance(s, str)
+                )
+
+            extensions = bco.get("extension_domain", [])
+            if isinstance(extensions, list):
+                for index, extension in enumerate(extensions):
+                    if not isinstance(extension, dict):
+                        continue  # Reported by the base schema.
+                    schema_uri = extension.get("extension_schema")
+                    if schema_uri is None:
+                        continue  # Reported by the base schema.
+                    extension_errors = self.validate_json(
+                        schema_uri,
+                        extension,
+                        prefix=("extension_domain", index),
+                    )
+                    if extension_errors is None:
+                        warnings.append(
+                            f"extension_domain[{index}]: extension schema "
+                            f"{schema_uri!r} is not available on this server, "
+                            "so this extension was not validated."
+                        )
+                    else:
+                        errors.extend(extension_errors)
+
+        return {
             identifier: {
                 "valid": not errors,
                 "number_of_errors": len(errors),
