@@ -110,10 +110,16 @@ class DraftsCreateApi(APIView):
         rejected_requests = False
         accepted_requests = False
         
-        if 'POST_api_objects_draft_create' in request.data:
-            data = legacy_api_converter(request.data)
+        if isinstance(data, dict) and 'POST_api_objects_draft_create' in data:
+            data = legacy_api_converter(data)
 
-        test_id = data[0]["contents"].get("object_id", None)
+        if not isinstance(data, list) or not data \
+                or not all(isinstance(item, dict) for item in data):
+            return invalid_request_body()
+
+        first_contents = data[0].get("contents")
+        test_id = first_contents.get("object_id") \
+            if isinstance(first_contents, dict) else None
         test_prefix = data[0].get("prefix", None)
 
         if test_id==BCO_000001_DRAFT["object_id"] and test_prefix == "TEST":
@@ -131,7 +137,7 @@ class DraftsCreateApi(APIView):
             )
         
         for index, object in enumerate(data):
-            response_id = object["contents"].get("object_id", index)
+            response_id = submitted_object_id(object, index)
             bco_prefix = object.get("prefix", index)
             prefix_permitted = user_can_draft_prefix(owner, bco_prefix)
 
@@ -151,7 +157,7 @@ class DraftsCreateApi(APIView):
                     status = "FORBIDDEN",
                     code= 400,
                     message= f"User, {owner}, does not have draft permissions"\
-                        + " for prefix {bco_prefix}.",
+                        + f" for prefix {bco_prefix}.",
                 ))
                 rejected_requests = True
                 continue
@@ -160,15 +166,28 @@ class DraftsCreateApi(APIView):
             if serialized_bco.is_valid():
                 try:
                     bco_instance = serialized_bco.create(serialized_bco.validated_data)
-                    response_id = bco_instance.object_id
-                    score = bco_instance.score
+                except Exception as err:
                     response_data.append(bulk_response_constructor(
                         identifier=response_id,
-                        status = "SUCCESS",
-                        code= 200,
-                        message= f"BCO {response_id} created with a score of {score}",
+                        status = "SERVER ERROR",
+                        code= 500,
+                        message= f"BCO {response_id} failed: {err}",
                     ))
-                    accepted_requests = True
+                    rejected_requests = True
+                    continue
+
+                response_id = bco_instance.object_id
+                score = bco_instance.score
+                validation = draft_validation_report(bco_instance.contents)
+                response_data.append(bulk_response_constructor(
+                    identifier=response_id,
+                    status = "SUCCESS",
+                    code= 200,
+                    message= f"BCO {response_id} created with a score of"\
+                        + f" {score}. {validation_summary(validation)}",
+                    data={"validation": validation},
+                ))
+                accepted_requests = True
 
                 except Exception as err:
                     response_data.append(bulk_response_constructor(
@@ -635,15 +654,6 @@ class DraftsModifyApi(APIView):
             if serialized_bco.is_valid():
                 try:
                     bco_instance = serialized_bco.update(serialized_bco.validated_data)
-                    score = bco_instance.score
-                    response_data.append(bulk_response_constructor(
-                        identifier=response_id,
-                        status = "SUCCESS",
-                        code= 200,
-                        message= f"BCO {response_id} updated with a sore of {score}",
-                    ))
-                    accepted_requests = True
-
                 except Exception as err:
                     response_data.append(bulk_response_constructor(
                         identifier=response_id,
@@ -652,6 +662,19 @@ class DraftsModifyApi(APIView):
                         message= f"BCO {response_id} failed. {err}",
                     ))
                     rejected_requests = True
+                    continue
+
+                score = bco_instance.score
+                validation = draft_validation_report(bco_instance.contents)
+                response_data.append(bulk_response_constructor(
+                    identifier=response_id,
+                    status = "SUCCESS",
+                    code= 200,
+                    message= f"BCO {response_id} updated with a score of"\
+                        + f" {score}. {validation_summary(validation)}",
+                    data={"validation": validation},
+                ))
+                accepted_requests = True
 
             else:
                 response_data.append(bulk_response_constructor(
@@ -663,23 +686,8 @@ class DraftsModifyApi(APIView):
                 ))
                 rejected_requests = True
 
-        if accepted_requests is False and rejected_requests == True:
-            return Response(
-                status=status.HTTP_400_BAD_REQUEST,
-                data=response_data
-            )
-        
-        if accepted_requests is True and rejected_requests is True:
-            return Response(
-                status=status.HTTP_207_MULTI_STATUS,
-                data=response_data
-            )
-
-        if accepted_requests is True and rejected_requests is False:
-            return Response(
-                status=status.HTTP_200_OK,
-                data=response_data
-            )
+        status_code = response_status(accepted_requests, rejected_requests)
+        return Response(status=status_code, data=response_data)
 
 class ValidateBcoApi(APIView):
     """Bulk Validate BCOs  [Bulk Enabled]
