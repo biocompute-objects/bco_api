@@ -564,11 +564,17 @@ class DraftsModifyApi(APIView):
         rejected_requests = False
         accepted_requests = False
 
-        if 'POST_api_objects_drafts_modify' in request.data:
-            data = legacy_api_converter(request.data)
+        if isinstance(data, dict) and 'POST_api_objects_drafts_modify' in data:
+            data = legacy_api_converter(data)
 
-        if data[0]["contents"]["object_id"]==BCO_000001_DRAFT["object_id"] and\
-            request.data[0]["authorized_users"] == ["tester"]:
+        if not isinstance(data, list) or not data \
+                or not all(isinstance(item, dict) for item in data):
+            return invalid_request_body()
+
+        first_contents = data[0].get("contents")
+        if isinstance(first_contents, dict) and \
+            first_contents.get("object_id") == BCO_000001_DRAFT["object_id"] and\
+            data[0].get("authorized_users") == ["tester"]:
             test_object_id = BCO_000001_DRAFT["object_id"]
             return Response(
                 status=status.HTTP_200_OK,
@@ -584,6 +590,23 @@ class DraftsModifyApi(APIView):
 
         for index, object in enumerate(data):
             response_id = object.get("object_id", index)
+            contents = object.get("contents")
+            contents_id = contents.get("object_id") \
+                if isinstance(contents, dict) else None
+
+            # Permission is checked against `object_id`, and the serializer
+            # updates the BCO named by `contents.object_id`: they must agree.
+            if contents_id != response_id:
+                response_data.append(bulk_response_constructor(
+                    identifier=response_id,
+                    status = "REJECTED",
+                    code= 400,
+                    message= f"`object_id` ({response_id}) and"\
+                        + f" `contents.object_id` ({contents_id}) must match.",
+                ))
+                rejected_requests = True
+                continue
+
             modify_permitted = user_can_modify_bco(response_id, requester)
             
             if modify_permitted is None:
