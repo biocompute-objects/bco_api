@@ -10,6 +10,16 @@ from prefix.selectors import get_user_prefixes
 from prefix.models import Prefix
 from biocompute.selectors import get_authorized_bcos
 
+
+def is_trusted_portal_issuer(issuer) -> bool:
+    """True if `issuer` is a portal listed in settings.TRUSTED_PORTAL_ISSUERS.
+
+    Trailing slashes are ignored on both sides.
+    """
+    if not isinstance(issuer, str):
+        return False
+    return issuer.rstrip("/") in settings.TRUSTED_PORTAL_ISSUERS
+
 def get_anon()-> User:
     """Get AnonymosUser
     """
@@ -30,7 +40,7 @@ def get_user_from_auth_token(token: str)-> User:
             return User.objects.get(email=payload['email'])
         except User.DoesNotExist:
             return None
-    if payload['iss'] in ['http://localhost:8080', 'https://test.portal.biochemistry.gwu.edu/', 'https://biocomputeobject.org/']:
+    if is_trusted_portal_issuer(payload['iss']):
         try:
             return User.objects.get(email=payload['email'])
         except User.DoesNotExist:

@@ -6,28 +6,38 @@ import os
 from datetime import timedelta
 import configparser
 import django
+from django.core.exceptions import ImproperlyConfigured
 BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 # --- SECURITY SETTINGS --- #
-# Load the server .secrets file.
-try:
-    secrets = configparser.ConfigParser()
-    secrets.read(BASE_DIR + "/.secrets")
-    DEBUG = secrets["SERVER"]["DEBUG"]
-    SERVER_VERSION = secrets["SERVER"]["SERVER_VERSION"]
-    ANON_KEY = secrets["DJANGO_KEYS"]["ANON_KEY"]
-    ALLOWED_HOSTS = secrets["SERVER"]["ALLOWED_HOSTS"].split(',')
-    SECRET_KEY = secrets["DJANGO_KEYS"]["SECRET_KEY"]
-    HOSTNAME = secrets["SERVER"]["HOSTNAME"]
-    DATABASE=secrets["SERVER"]["DATABASE"]
-    HUMAN_READABLE_HOSTNAME = secrets["SERVER"]["HUMAN_READABLE_HOSTNAME"]
-    PUBLIC_HOSTNAME = secrets["SERVER"]["PUBLIC_HOSTNAME"]
-    EMAIL_BACKEND = secrets["SERVER"]["EMAIL_BACKEND"]
-    CORS_ORIGIN_WHITELIST = ["http://localhost:3000"]
+# Load the server .secrets file. If the file exists, every required key must be
+# present: a typo must not silently drop a server into the insecure local
+# defaults below. The defaults apply only when there is no .secrets file at all
+# (local development and CI).
+SECRETS_FILE = os.path.join(BASE_DIR, ".secrets")
+secrets = configparser.ConfigParser()
+
+if os.path.exists(SECRETS_FILE):
+    secrets.read(SECRETS_FILE)
+    try:
+        DEBUG = secrets.getboolean("SERVER", "DEBUG")
+        SERVER_VERSION = secrets["SERVER"]["SERVER_VERSION"]
+        ANON_KEY = secrets["DJANGO_KEYS"]["ANON_KEY"]
+        ALLOWED_HOSTS = secrets["SERVER"]["ALLOWED_HOSTS"].split(',')
+        SECRET_KEY = secrets["DJANGO_KEYS"]["SECRET_KEY"]
+        HOSTNAME = secrets["SERVER"]["HOSTNAME"]
+        DATABASE=secrets["SERVER"]["DATABASE"]
+        HUMAN_READABLE_HOSTNAME = secrets["SERVER"]["HUMAN_READABLE_HOSTNAME"]
+        PUBLIC_HOSTNAME = secrets["SERVER"]["PUBLIC_HOSTNAME"]
+        EMAIL_BACKEND = secrets["SERVER"]["EMAIL_BACKEND"]
+    except (KeyError, configparser.Error, ValueError) as exc:
+        raise ImproperlyConfigured(
+            f"{SECRETS_FILE} is missing or has an invalid value for {exc}"
+        ) from exc
     CORS_ORIGIN_ALLOW_ALL = True
     CORS_ORIGIN_WHITELIST = ["*"]
-    
-except KeyError:
+
+else:
     SECRET_KEY="^2uql114+yy0d$xv6+lm8*#1=uxs_oa0zw0bvu^fpi4tc9x0i"
     ANON_KEY="627626823549f787c3ec763ff687169206626149"
     DEBUG=True
@@ -41,6 +51,47 @@ except KeyError:
     EMAIL_BACKEND="django.core.mail.backends.console.EmailBackend"
     CORS_ORIGIN_ALLOW_ALL = True
     CORS_ORIGIN_WHITELIST = ["http://localhost:3000"]
+
+
+def _optional(key, default=None):
+    """An optional [SERVER] key from .secrets; `default` when absent or blank."""
+    value = secrets.get("SERVER", key, fallback=None)
+    return value.strip() if value and value.strip() else default
+
+
+def _optional_list(key, default):
+    value = _optional(key)
+    if value is None:
+        return default
+    return [item.strip() for item in value.split(",") if item.strip()]
+
+
+# Portal (portal_userdb) token issuers this server trusts. A portal token is
+# verified by calling back to `<iss>/users/auth/verify/`, so only list portals
+# whose user database should be accepted here. Trailing slashes are ignored.
+TRUSTED_PORTAL_ISSUERS = [
+    issuer.rstrip("/")
+    for issuer in _optional_list(
+        "TRUSTED_PORTAL_ISSUERS",
+        [
+            "http://localhost:8080",
+            "https://test.portal.biochemistry.gwu.edu",
+            "https://biocomputeobject.org",
+        ],
+    )
+]
+
+# Serving under a URL prefix (e.g. /argosdb). nginx strips the prefix before
+# proxying; Django adds it back to the URLs it generates.
+FORCE_SCRIPT_NAME = _optional("FORCE_SCRIPT_NAME")
+
+# Separate cookie names/paths so two instances on one hostname don't collide.
+_COOKIE_PREFIX = _optional("COOKIE_PREFIX", "")
+_COOKIE_PATH = _optional("COOKIE_PATH", "/")
+SESSION_COOKIE_NAME = f"{_COOKIE_PREFIX}sessionid"
+CSRF_COOKIE_NAME = f"{_COOKIE_PREFIX}csrftoken"
+SESSION_COOKIE_PATH = _COOKIE_PATH
+CSRF_COOKIE_PATH = _COOKIE_PATH
 
 
 # Use the REST framework
@@ -175,9 +226,9 @@ USE_TZ = True
 # Static files (CSS, JavaScript, Images)
 # https://docs.djangoproject.com/en/3.0/howto/static-files/
 
-STATIC_URL = "/api/static/"
+STATIC_URL = _optional("STATIC_URL", "/api/static/")
 STATICFILES_DIRS = [os.path.join(BASE_DIR, 'static')]
-# STATIC_ROOT = "/var/www/bcoeditor/bco_api/bco_api/static/"
+STATIC_ROOT = _optional("STATIC_ROOT")
 
 # ----- CUSTOM VARIABLES AND METHODS ----- #
 # Load request and validation templates (definitions).

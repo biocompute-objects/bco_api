@@ -16,7 +16,7 @@ from rest_framework_jwt.settings import api_settings
 from rest_framework_jwt.utils import jwt_get_secret_key
 from google.oauth2 import id_token
 from google.auth.transport import requests as g_requests
-from authentication.selectors import get_anon
+from authentication.selectors import get_anon, is_trusted_portal_issuer
 from authentication.models import Authentication, NewUser
 
 ANON_KEY = settings.ANON_KEY
@@ -57,7 +57,7 @@ class CustomJSONWebTokenAuthentication(BaseAuthentication):
                     user = authenticate_orcid(unverified_payload, token)
                 if unverified_payload['iss'] == 'accounts.google.com':
                     user = authenticate_google(token)
-                if unverified_payload['iss'] in ['http://localhost:8080', 'https://test.portal.biochemistry.gwu.edu', 'https://biocomputeobject.org']:
+                if is_trusted_portal_issuer(unverified_payload['iss']):
                     user = authenticate_portal(unverified_payload, token)
                 if user:
                     return (user, token)
@@ -83,7 +83,9 @@ def authenticate_portal(payload: dict, token:str)-> User:
     """
 
     response = requests.post(
-        payload['iss']+'/users/auth/verify/', json={"token":token}
+        payload['iss'].rstrip('/') + '/users/auth/verify/',
+        json={"token": token},
+        timeout=10,
     )
     if response.status_code == 201:
         try:
