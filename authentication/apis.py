@@ -16,7 +16,8 @@ from authentication.models import Authentication, NewUser
 from authentication.selectors import (
     check_user_email,
     get_user_info,
-    check_new_user
+    check_new_user,
+    is_trusted_portal_issuer,
 )
 from authentication.services import (
     validate_token,
@@ -532,10 +533,28 @@ class RegisterUserNoVerificationAPI(APIView):
         user_info = self.InputSerializer(data=request.data)
         user_info.is_valid(raise_exception=True)
         token = user_info.validated_data['token']
-        url = user_info.validated_data['hostname']
         email = user_info.validated_data['email']
+
+        # The portal to call back is taken from the token's issuer, which must
+        # be trusted, never from the request body: the request's `hostname`
+        # would let anyone point verification (and the new account's API
+        # token, sent by send_bcodb) at a server they control.
+        try:
+            unverified_payload = jwt.decode(token, None, False)
+        except jwt.exceptions.InvalidTokenError:
+            unverified_payload = {}
+        issuer = unverified_payload.get('iss')
+        if not is_trusted_portal_issuer(issuer):
+            return Response(status=status.HTTP_401_UNAUTHORIZED, data={"message": "portal authentication was invalid"})
+        url = issuer.rstrip('/') + '/users/'
         if validate_token(token, url) is False:
             return Response(status=status.HTTP_401_UNAUTHORIZED, data={"message": "portal authentication was invalid"})
+        # The issuer has now vouched for the token, so its claims can be used.
+        if str(unverified_payload.get('email', '')).lower() != email.lower():
+            return Response(
+                status=status.HTTP_403_FORBIDDEN,
+                data={"message": "email does not match the portal account"},
+            )
         if check_user_email(email) is True:
             return Response(
                 status=status.HTTP_409_CONFLICT,
@@ -545,7 +564,7 @@ class RegisterUserNoVerificationAPI(APIView):
         data = json.dumps(get_user_info(user), default=str)
 
         response = send_bcodb(
-            data=data, request_info=user_info.validated_data
+            data=data, request_info={"token": token, "hostname": url}
         )
         if response.status_code == 200:
             return Response(status=status.HTTP_201_CREATED, data={"message": "user account created"})

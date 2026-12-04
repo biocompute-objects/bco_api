@@ -206,6 +206,7 @@ def validate_token(token: str, url: str)-> bool:
         data=json.dumps({"token": token}, default=str),
         headers=headers,
         url=url+'auth/verify/',
+        timeout=10,
     )
 
     if response.status_code != 201:
@@ -284,5 +285,6 @@ def send_bcodb(data: str, request_info: dict):
         data=data,
         headers=headers,
         url=request_info['hostname']+'bcodb/add/',
+        timeout=10,
     )
     return response
