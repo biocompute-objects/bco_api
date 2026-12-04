@@ -227,7 +227,10 @@ USE_TZ = True
 # https://docs.djangoproject.com/en/3.0/howto/static-files/
 
 STATIC_URL = _optional("STATIC_URL", "/api/static/")
-STATICFILES_DIRS = [os.path.join(BASE_DIR, 'static')]
+# The repo has no static/ directory; listing a missing one breaks collectstatic.
+STATICFILES_DIRS = [
+    d for d in [os.path.join(BASE_DIR, 'static')] if os.path.isdir(d)
+]
 STATIC_ROOT = _optional("STATIC_ROOT")
 
 # ----- CUSTOM VARIABLES AND METHODS ----- #
